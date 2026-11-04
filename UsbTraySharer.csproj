@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <!-- .NET Framework 4.8 随 Windows 10 1903+ / Windows 11 预装，无需安装任何运行时 -->
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <LangVersion>10.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <RootNamespace>UsbTraySharer</RootNamespace>
+    <AssemblyName>UsbTraySharer</AssemblyName>
+    <PlatformTarget>x64</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>icon.ico</ApplicationIcon>
+    <Version>1.0.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <InformationalVersion>1.0.0.0</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <Product>USB 共享托盘</Product>
+    <AssemblyTitle>USB 共享托盘</AssemblyTitle>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 框架自带的 JavaScriptSerializer，用于解析 `usbipd state` 的 JSON 输出 -->
+    <Reference Include="System.Web.Extensions" />
+    <!-- 框架自带的 InputBox，用于“手动添加电脑” -->
+    <Reference Include="Microsoft.VisualBasic" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 离线安装：脚本、双击入口与安装包随 exe 一起发布，托盘“安装…”菜单直接调用，不联网 -->
+    <None Remove="deploy\**\*" />
+    <None Include="deploy\Install-Usbipd.ps1" Link="Install-Usbipd.ps1" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="deploy\*.cmd" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="deploy\packages\**\*" Link="packages\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="deploy\licenses\**\*" Link="licenses\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="readme.md" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

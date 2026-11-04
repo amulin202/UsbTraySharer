@@ -1,0 +1,17 @@
+* text=auto
+
+.gitattributes text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+
+*.exe binary
+*.dll binary
+*.msi binary
+*.ico binary
+*.zip binary
+
+# Preserve upstream license formatting.
+deploy/licenses/** -whitespace

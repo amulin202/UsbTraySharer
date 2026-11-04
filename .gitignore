@@ -1,0 +1,20 @@
+# .NET build output
+[Bb]in/
+[Oo]bj/
+[Aa]rtifacts/
+
+# Local IDE settings
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Local code index and temporary files
+.codegraph/
+*.tmp
+*.temp
+*.log
+Thumbs.db
+Desktop.ini
