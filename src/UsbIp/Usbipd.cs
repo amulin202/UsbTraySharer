@@ -4,6 +4,8 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
 namespace UsbTraySharer
@@ -16,11 +18,11 @@ namespace UsbTraySharer
     internal sealed class UsbipdNotFoundException : UsbipdException
     {
         public UsbipdNotFoundException()
-            : base("未找到 usbipd-win，可在托盘菜单中点“安装共享组件”") { }
+            : base("未找到 usbipd-win，可在主面板或托盘菜单中点击“安装共享组件”") { }
     }
 
     /// <summary>
-    /// usbipd-win（共享端）CLI 调用。查询（state）以普通权限运行并捕获输出；
+    /// usbipd-win（共享端）CLI 调用。查询（state）以普通权限异步运行并捕获输出；
     /// bind/unbind 通过 runas 单独提权，只看退出码。
     /// </summary>
     internal static class Usbipd
@@ -28,8 +30,11 @@ namespace UsbTraySharer
         private static readonly TimeSpan QueryTimeout = TimeSpan.FromSeconds(15);
         private static readonly TimeSpan ChangeTimeout = TimeSpan.FromSeconds(60);
 
-        private static readonly Regex BusIdPattern = new Regex(@"^\d{1,3}-\d{1,3}$", RegexOptions.CultureInvariant);
-        private static readonly Regex HardwareIdPattern = new Regex(@"^[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}$", RegexOptions.CultureInvariant);
+        // 兼容 Windows (1-3) 以及 Linux/多级集线器 USB/IP 服务端 (1-1.2, 3-2.1.4)
+        private static readonly Regex BusIdPattern = new Regex(@"^\d{1,3}-\d{1,3}(\.\d{1,3})*$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        private static readonly Regex HardwareIdPattern = new Regex(@"^[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
         public static bool IsValidHardwareId(string? value) => value != null && HardwareIdPattern.IsMatch(value);
 
@@ -59,35 +64,42 @@ namespace UsbTraySharer
         private static string RequireExecutable() => FindExecutable() ?? throw new UsbipdNotFoundException();
 
         /// <summary>读取所有设备（已连接的与已持久化共享的）。需要 usbipd-win 4.0+。</summary>
-        public static IReadOnlyList<UsbDevice> GetState()
+        public static IReadOnlyList<UsbDevice> GetState() => GetStateAsync().GetAwaiter().GetResult();
+
+        public static async Task<IReadOnlyList<UsbDevice>> GetStateAsync(CancellationToken cancellation = default)
         {
-            var result = ProcessRunner.Run(RequireExecutable(), "state", QueryTimeout);
+            var result = await ProcessRunner.RunAsync(RequireExecutable(), "state", QueryTimeout, cancellation: cancellation)
+                .ConfigureAwait(false);
             if (result.ExitCode != 0)
                 throw new UsbipdException($"usbipd state 执行失败（需要 usbipd-win 4.0 或更高版本）：{result.Message}");
             return ParseState(result.Output);
         }
 
         /// <summary>共享当前连接在 busId 端口上的设备（持久化，重启后保留）。</summary>
-        public static void Bind(string busId)
+        public static void Bind(string busId) => BindAsync(busId).GetAwaiter().GetResult();
+
+        public static Task BindAsync(string busId, CancellationToken cancellation = default)
         {
             if (!IsValidBusId(busId)) throw new ArgumentException($"无效的 BUSID：{busId}");
-            RunElevated("bind", $"bind --busid {busId}");
+            return RunElevatedAsync("bind", $"bind --busid {busId}", cancellation);
         }
 
         /// <summary>取消共享；按持久化 GUID 定位，设备未连接时同样有效。</summary>
-        public static void Unbind(UsbDevice device)
+        public static void Unbind(UsbDevice device) => UnbindAsync(device).GetAwaiter().GetResult();
+
+        public static Task UnbindAsync(UsbDevice device, CancellationToken cancellation = default)
         {
             if (device.PersistedGuid != null && Guid.TryParse(device.PersistedGuid, out var guid))
-                RunElevated("unbind", $"unbind --guid {guid:D}");
-            else if (IsValidBusId(device.BusId))
-                RunElevated("unbind", $"unbind --busid {device.BusId}");
-            else
-                throw new UsbipdException("无法定位要取消共享的设备。");
+                return RunElevatedAsync("unbind", $"unbind --guid {guid:D}", cancellation);
+            if (IsValidBusId(device.BusId))
+                return RunElevatedAsync("unbind", $"unbind --busid {device.BusId}", cancellation);
+            throw new UsbipdException("无法定位要取消共享的设备。");
         }
 
-        private static void RunElevated(string verb, string arguments)
+        private static async Task RunElevatedAsync(string verb, string arguments, CancellationToken cancellation)
         {
-            var exitCode = ProcessRunner.RunElevated(RequireExecutable(), arguments, ChangeTimeout);
+            var exitCode = await ProcessRunner.RunElevatedAsync(RequireExecutable(), arguments, ChangeTimeout, cancellation: cancellation)
+                .ConfigureAwait(false);
             if (exitCode != 0)
                 throw new UsbipdException($"usbipd {verb} 失败（退出码 {exitCode}）。");
         }

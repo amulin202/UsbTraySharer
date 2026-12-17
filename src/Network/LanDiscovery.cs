@@ -12,16 +12,19 @@ namespace UsbTraySharer
 {
     /// <summary>
     /// 在本机所在网段中查找开放 USB/IP 端口（3240）的电脑。
-    /// 只扫描有默认网关的物理/无线网卡所在网段，网段大于 /24 时只扫本机所在的 /24。
+    /// 结合 U-Share 快速 UDP 发现（毫秒级拿主机名）与 TCP 3240 握手探测（兼容纯 usbipd-win 主机）。
     /// </summary>
     internal static class LanDiscovery
     {
         private const int MaxParallel = 128;
-        private static readonly TimeSpan ProbeTimeout = TimeSpan.FromMilliseconds(1200);
+        private static readonly TimeSpan UdpProbeTimeout = TimeSpan.FromMilliseconds(450);
+        private static readonly TimeSpan ProbeTimeout = TimeSpan.FromMilliseconds(1000);
         private const NetworkInterfaceType PropVirtual = (NetworkInterfaceType)53; // 代理/VPN 等虚拟网卡
 
-        public static async Task<IReadOnlyList<IPAddress>> FindServersAsync(CancellationToken cancellation = default)
+        public static async Task<(IReadOnlyList<IPAddress> Servers, IReadOnlyDictionary<IPAddress, string> PeerNames)>
+            FindServersWithNamesAsync(CancellationToken cancellation = default)
         {
+            var udpTask = LanPeerDiscovery.DiscoverAsync(UdpProbeTimeout, cancellation);
             var found = new ConcurrentBag<IPAddress>();
             using var gate = new SemaphoreSlim(MaxParallel);
 
@@ -31,7 +34,8 @@ namespace UsbTraySharer
                 try
                 {
                     // 必须完成 USB/IP 握手才算：代理软件的 TUN 模式会接受任意 TCP 连接
-                    await UsbipProtocol.QueryDevicesAsync(address, ProbeTimeout).ConfigureAwait(false);
+                    await UsbipProtocol.QueryDevicesAsync(address, ProbeTimeout, cancellation: cancellation)
+                        .ConfigureAwait(false);
                     found.Add(address);
                 }
                 catch (Exception)
@@ -43,9 +47,37 @@ namespace UsbTraySharer
                     gate.Release();
                 }
             });
-            await Task.WhenAll(probes).ConfigureAwait(false);
 
-            return found.OrderBy(a => BitConverter.ToUInt32(a.GetAddressBytes().Reverse().ToArray(), 0)).ToList();
+            await Task.WhenAll(probes).ConfigureAwait(false);
+            var peerNames = await udpTask.ConfigureAwait(false);
+
+            // 若 UDP 发现到了同行 U-Share 主机且其 3240 端口有响应，自然已在 found 中；同时对仅 UDP 响应的主机再补查一次
+            var unique = new HashSet<IPAddress>(found);
+            foreach (var peer in peerNames.Keys)
+            {
+                if (unique.Contains(peer)) continue;
+                try
+                {
+                    await UsbipProtocol.QueryDevicesAsync(peer, ProbeTimeout, cancellation: cancellation)
+                        .ConfigureAwait(false);
+                    unique.Add(peer);
+                }
+                catch
+                {
+                    // 对方可能仅做客户端或未装 usbipd
+                }
+            }
+
+            var ordered = unique
+                .OrderBy(a => BitConverter.ToUInt32(a.GetAddressBytes().Reverse().ToArray(), 0))
+                .ToList();
+            return (ordered, peerNames);
+        }
+
+        public static async Task<IReadOnlyList<IPAddress>> FindServersAsync(CancellationToken cancellation = default)
+        {
+            var (servers, _) = await FindServersWithNamesAsync(cancellation).ConfigureAwait(false);
+            return servers;
         }
 
         internal static IEnumerable<IPAddress> GetCandidateAddresses()

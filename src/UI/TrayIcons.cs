@@ -6,46 +6,80 @@ using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace UsbTraySharer
 {
     internal enum TrayState
     {
         Idle,     // 未共享 / 未找到设备
-        Shared,   // 已 bind，等待客户端
-        Attached, // 已有客户端连接
-        Error,    // usbipd 缺失或调用失败
+        Shared,   // 已共享（USB/IP 或免驱动 ADB），等待客户端
+        Attached, // 已有客户端连接或本机正在使用远程设备
+        Error,    // 组件异常或调用失败
     }
 
-    /// <summary>按状态在运行时绘制托盘图标，不依赖外部 ico 文件。</summary>
+    /// <summary>按状态在运行时绘制高清晰度托盘图标，自动响应系统 DPI/显示缩放变化并释放旧句柄。</summary>
     internal sealed class TrayIcons : IDisposable
     {
         private readonly Dictionary<TrayState, Icon> _cache = new Dictionary<TrayState, Icon>();
+        private Size _cachedSize;
+        private bool _disposed;
+
+        public event EventHandler? IconsInvalidated;
+
+        public TrayIcons()
+        {
+            _cachedSize = SystemInformation.SmallIconSize;
+            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+        }
 
         public Icon Get(TrayState state)
         {
+            var currentSize = SystemInformation.SmallIconSize;
+            if (currentSize != _cachedSize)
+            {
+                ClearCache();
+                _cachedSize = currentSize;
+            }
             if (!_cache.TryGetValue(state, out var icon))
-                _cache[state] = icon = Create(state);
+                _cache[state] = icon = Create(state, currentSize);
             return icon;
         }
 
-        public void Dispose()
+        private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+        {
+            if (_disposed) return;
+            var currentSize = SystemInformation.SmallIconSize;
+            if (currentSize == _cachedSize) return;
+            ClearCache();
+            _cachedSize = currentSize;
+            IconsInvalidated?.Invoke(this, EventArgs.Empty);
+        }
+
+        private void ClearCache()
         {
             foreach (var icon in _cache.Values) icon.Dispose();
             _cache.Clear();
         }
 
-        private static Icon Create(TrayState state)
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+            ClearCache();
+        }
+
+        private static Icon Create(TrayState state, Size size)
         {
             var color = state switch
             {
                 TrayState.Shared => Color.FromArgb(0x2E, 0x9E, 0x44),
                 TrayState.Attached => Color.FromArgb(0x1F, 0x6F, 0xEB),
                 TrayState.Error => Color.FromArgb(0xD9, 0x48, 0x2B),
-                _ => Color.FromArgb(0x80, 0x80, 0x80),
+                _ => Color.FromArgb(0x70, 0x78, 0x82),
             };
 
-            var size = SystemInformation.SmallIconSize;
             using var bitmap = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppArgb);
             using (var g = Graphics.FromImage(bitmap))
             {

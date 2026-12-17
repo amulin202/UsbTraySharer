@@ -4,6 +4,7 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace UsbTraySharer
@@ -68,48 +69,41 @@ namespace UsbTraySharer
             QueryDevicesAsync(address, timeout).GetAwaiter().GetResult();
 
         /// <summary>
-        /// 全异步查询，timeout 覆盖连接 + 握手全过程；超时即关闭连接，不占用线程。
+        /// 全异步查询，timeout 覆盖连接 + 握手全过程；超时即关闭连接，不泄漏 Socket 或定时器。
         /// socks 非空时经 EasyTier 的 SOCKS5 入口访问虚拟网络地址；hostKey 为结果中的主机标识（默认为 IP）。
         /// </summary>
         public static async Task<IReadOnlyList<RemoteDevice>> QueryDevicesAsync(IPAddress address, TimeSpan timeout,
-            IPEndPoint? socks = null, string? hostKey = null)
+            IPEndPoint? socks = null, string? hostKey = null, CancellationToken cancellation = default)
         {
-            var connection = new Connection();
-            try
+            using var client = new TcpClient(socks != null ? AddressFamily.InterNetwork : address.AddressFamily) { NoDelay = true };
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            linked.CancelAfter(timeout);
+
+            var work = QueryCoreAsync(client, address, socks, hostKey ?? address.ToString());
+            var delay = Task.Delay(Timeout.Infinite, linked.Token);
+            var finished = await Task.WhenAny(work, delay).ConfigureAwait(false);
+            if (finished != work)
             {
-                var work = QueryCoreAsync(connection, address, socks, hostKey ?? address.ToString());
-                var finished = await Task.WhenAny(work, Task.Delay(timeout)).ConfigureAwait(false);
-                if (finished != work)
-                {
-                    _ = work.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
-                    throw new TimeoutException($"{address}:{DefaultPort} 无响应。");
-                }
-                return await work.ConfigureAwait(false);
+                client.Close();
+                _ = work.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                if (cancellation.IsCancellationRequested)
+                    throw new OperationCanceledException(cancellation);
+                throw new TimeoutException($"{address}:{DefaultPort} 无响应。");
             }
-            finally
-            {
-                connection.Client?.Close();
-            }
+
+            linked.Cancel();
+            return await work.ConfigureAwait(false);
         }
 
-        private sealed class Connection
-        {
-            public TcpClient? Client;
-        }
-
-        private static async Task<IReadOnlyList<RemoteDevice>> QueryCoreAsync(Connection connection, IPAddress address,
+        private static async Task<IReadOnlyList<RemoteDevice>> QueryCoreAsync(TcpClient client, IPAddress address,
             IPEndPoint? socks, string host)
         {
             if (socks != null)
-            {
-                connection.Client = await Socks5.ConnectAsync(socks, address, DefaultPort).ConfigureAwait(false);
-            }
+                await Socks5.ConnectAsync(client, socks, address, DefaultPort).ConfigureAwait(false);
             else
-            {
-                connection.Client = new TcpClient(address.AddressFamily);
-                await connection.Client.ConnectAsync(address, DefaultPort).ConfigureAwait(false);
-            }
-            var stream = connection.Client.GetStream();
+                await client.ConnectAsync(address, DefaultPort).ConfigureAwait(false);
+
+            var stream = client.GetStream();
 
             var request = new byte[8];
             WriteUInt16(request, 0, Version);
@@ -133,7 +127,8 @@ namespace UsbTraySharer
                 var vendorId = ReadUInt16(record, 300);
                 var productId = ReadUInt16(record, 302);
                 var interfaceCount = record[311];
-                await ReadExactlyAsync(stream, interfaceCount * InterfaceRecordSize).ConfigureAwait(false);
+                if (interfaceCount > 0)
+                    await ReadExactlyAsync(stream, interfaceCount * InterfaceRecordSize).ConfigureAwait(false);
 
                 if (busId.Length > 0)
                     devices.Add(new RemoteDevice(host, busId, vendorId, productId, UsbDevice.ParseSerial(path)));

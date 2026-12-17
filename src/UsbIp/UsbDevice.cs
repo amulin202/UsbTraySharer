@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
 
@@ -8,27 +9,34 @@ namespace UsbTraySharer
     {
         private static readonly Regex VidPidPattern = new Regex(
             @"VID_([0-9A-F]{4})&PID_([0-9A-F]{4})",
-            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
-        /// <summary>常见手机厂商 USB VID（小写）。识别不依赖设备描述文字。</summary>
-        private static readonly Dictionary<string, string> PhoneVendors = new Dictionary<string, string>
+        /// <summary>常见手机厂商与移动芯片平台 USB VID（小写）。识别不依赖设备描述文字。</summary>
+        private static readonly Dictionary<string, string> PhoneVendors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            ["18d1"] = "Android", // Google VID，多数安卓手机（含小米）在 ADB 模式下使用
+            ["18d1"] = "Android", // Google VID，多数安卓手机（含小米/Pixel）在 ADB 模式下使用
             ["04e8"] = "Samsung",
             ["2717"] = "Xiaomi",
             ["12d1"] = "Huawei",
             ["339b"] = "Honor",
             ["2a70"] = "OnePlus",
             ["22d9"] = "OPPO/realme",
-            ["2d95"] = "vivo",
+            ["2d95"] = "vivo/iQOO",
             ["2a45"] = "Meizu",
-            ["19d2"] = "ZTE",
+            ["19d2"] = "ZTE/Nubia",
             ["17ef"] = "Lenovo",
             ["22b8"] = "Motorola",
             ["0fce"] = "Sony",
             ["1004"] = "LG",
             ["0bb4"] = "HTC",
             ["05ac"] = "Apple",
+            ["2970"] = "Nothing",
+            ["0b05"] = "ASUS",
+            ["2b4c"] = "BlackShark",
+            ["29a9"] = "Smartisan",
+            ["05c6"] = "Qualcomm",
+            ["0e8d"] = "MediaTek",
+            ["1782"] = "Unisoc",
         };
 
         public UsbDevice(string instanceId, string description, string? busId,
@@ -61,11 +69,14 @@ namespace UsbTraySharer
         /// <summary>已连接（attach）的远端客户端地址。</summary>
         public string? ClientIpAddress { get; }
 
-        /// <summary>VID:PID（小写），用作跨端口稳定的设备标识。</summary>
+        /// <summary>VID:PID（小写），用作跨端口的型号级标识。</summary>
         public string? HardwareId { get; }
 
         /// <summary>设备序列号（如 ADB 序列号）；没有序列号的设备为 null。</summary>
         public string? Serial { get; }
+
+        /// <summary>精确区分多台同 VID:PID 设备的唯一键（序列号优先，否则回退 InstanceId）。</summary>
+        public string UniqueKey => !string.IsNullOrEmpty(Serial) ? $"serial:{Serial}" : $"inst:{InstanceId}";
 
         public bool IsConnected => BusId != null;
         public bool IsBound => PersistedGuid != null;
@@ -75,7 +86,7 @@ namespace UsbTraySharer
 
         public static string? GetPhoneVendor(string? hardwareId) =>
             hardwareId != null && hardwareId.Length >= 4 &&
-            PhoneVendors.TryGetValue(hardwareId.Substring(0, 4).ToLowerInvariant(), out var name) ? name : null;
+            PhoneVendors.TryGetValue(hardwareId.Substring(0, 4), out var name) ? name : null;
 
         public bool IsLikelyPhone => VendorName != null;
 

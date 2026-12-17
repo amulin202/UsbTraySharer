@@ -1,16 +1,16 @@
 ﻿<#
 .SYNOPSIS
-    从程序目录下的 packages\ 离线安装 UsbTraySharer 的依赖组件（不访问网络）。
+    安装 UsbTraySharer 的依赖组件（离线优先；轻装版缺失本地包时自动按 SHA-256 + 数字签名在线拉取并校验）。
 
 .DESCRIPTION
     组件：
       Server  共享端 usbipd-win —— 把本机 USB 设备共享出去（需要 4.0+）。
       Client  使用端 usbip-win2 —— 把其他电脑共享的设备接到本机（含虚拟 USB 控制器驱动，装完需重启）。
 
-    流程：自动提权 → 检查已装版本 → 在 packages\ 中按本机架构选择安装包
-          → 按 SHA256SUMS.txt 校验哈希 + 校验数字签名 → 静默安装到默认目录 → 验证。
+    流程：自动提权 → 检查已装版本 → 优先在 packages\ 查找当前架构离线包
+          （轻装版无离线包时按 SHA256SUMS.txt 精确版本从官方 GitHub Release 下载到临时目录）
+          → 校验 SHA-256 哈希 + 校验 Authenticode 数字签名 → 静默安装到默认目录 → 验证。
     UsbTraySharer 只从默认目录调用这两个工具，请勿更改安装位置。
-    安装包由开发者用 UsbTraySharer\tools\Update-Packages.ps1 准备。
 
 .PARAMETER Component
     Server（默认）、Client 或 All。
@@ -23,13 +23,6 @@
 
 .PARAMETER AllowedRemoteAddress
     把 usbipd 防火墙入站规则（TCP 3240）限制为这些地址，如 192.168.1.20 或 192.168.1.0/24。
-
-.EXAMPLE
-    .\Install-Usbipd.ps1                       # 共享端
-.EXAMPLE
-    .\Install-Usbipd.ps1 -Component Client     # 使用端
-.EXAMPLE
-    .\Install-Usbipd.ps1 -Component All -AllowedRemoteAddress 192.168.1.20
 #>
 [CmdletBinding()]
 param(
@@ -42,6 +35,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
 # 经 -File 重新启动时数组会以 "a,b" 单个字符串传入，这里统一拆开
 $AllowedRemoteAddress = @($AllowedRemoteAddress | ForEach-Object { $_ -split ',' } |
     ForEach-Object { $_.Trim() } | Where-Object { $_ })
@@ -113,34 +109,81 @@ function Get-ExpectedHashes {
     return $map
 }
 
+function Get-OfficialDownloadUrl([string]$FileName, [string]$Version) {
+    if ($FileName -like 'usbipd-win_*') {
+        return "https://github.com/dorssel/usbipd-win/releases/download/v$Version/$FileName"
+    }
+    if ($FileName -like 'USBip-*') {
+        return "https://github.com/vadimgrn/usbip-win2/releases/download/v.$Version/$FileName"
+    }
+    throw "未知组件安装包，无法推断官方下载地址：$FileName"
+}
+
 <#
-  在 packages\ 中选出匹配 $Regex（第 1 个分组为版本号）的最高版本安装包，
-  并校验哈希（必须在 SHA256SUMS.txt 中）与数字签名。返回 @{ Path; Version }。
+  优先在 packages\ 中选出匹配 $Regex 的离线安装包；
+  若为轻装版（本地无安装包），则按 SHA256SUMS.txt 中记录的精确文件名与哈希在线拉取至临时目录，
+  并同样强制通过 SHA-256 哈希 + Authenticode 数字签名双重校验。
 #>
 function Select-Package([string]$Regex, [string]$Description) {
-    if (-not (Test-Path $PackageDir)) { throw "找不到安装包目录：$PackageDir" }
+    $hashes = Get-ExpectedHashes
+    $localCandidates = @()
+    if (Test-Path $PackageDir) {
+        $localCandidates = @(Get-ChildItem $PackageDir -File | ForEach-Object {
+            if ($_.Name -match $Regex) {
+                [pscustomobject]@{ Name = $_.Name; Path = $_.FullName; Version = ConvertTo-Version $Matches[1]; VersionText = $Matches[1]; IsLocal = $true }
+            }
+        } | Sort-Object Version -Descending)
+    }
 
-    $candidates = @(Get-ChildItem $PackageDir -File | ForEach-Object {
-        if ($_.Name -match $Regex) { [pscustomobject]@{ File = $_; Version = ConvertTo-Version $Matches[1] } }
-    } | Sort-Object Version -Descending)
-    if ($candidates.Count -eq 0) { throw "安装包目录中没有适用于本机的 $Description 安装包：$PackageDir" }
-    $pick = $candidates[0]
+    $pick = $null
+    if ($localCandidates.Count -gt 0) {
+        $pick = $localCandidates[0]
+    }
+    else {
+        # 轻装版：从 SHA256SUMS.txt 查找受信任的精确版本并在线下载
+        $manifestCandidates = @($hashes.Keys | ForEach-Object {
+            if ($_ -match $Regex) {
+                [pscustomobject]@{ Name = $_; Path = (Join-Path $env:TEMP $_); Version = ConvertTo-Version $Matches[1]; VersionText = $Matches[1]; IsLocal = $false }
+            }
+        } | Sort-Object Version -Descending)
+        if ($manifestCandidates.Count -eq 0) {
+            throw "安装包目录与校验清单中均没有适用于本机的 $Description 安装包：$PackageDir"
+        }
+        $pick = $manifestCandidates[0]
+        $url = Get-OfficialDownloadUrl $pick.Name $pick.VersionText
+        Write-Step "轻装版在线获取 $($pick.Name)"
+        Write-Ok "来源：$url"
+        $wc = New-Object Net.WebClient
+        $wc.Headers.Add('User-Agent', 'UsbTraySharer-Installer')
+        try {
+            $wc.DownloadFile($url, $pick.Path)
+        }
+        finally {
+            $wc.Dispose()
+        }
+    }
 
-    Write-Step "校验 $($pick.File.Name)"
-    $expected = (Get-ExpectedHashes)[$pick.File.Name]
-    if (-not $expected) { throw "$($pick.File.Name) 不在 SHA256SUMS.txt 中，拒绝安装。" }
-    $actual = Get-Sha256 $pick.File.FullName
-    if ($actual -ne $expected) { throw "$($pick.File.Name) 哈希不匹配（文件可能损坏或被替换），拒绝安装。" }
+    Write-Step "校验 $($pick.Name)"
+    $expected = $hashes[$pick.Name]
+    if (-not $expected) { throw "$($pick.Name) 不在 SHA256SUMS.txt 中，拒绝安装。" }
+    $actual = Get-Sha256 $pick.Path
+    if ($actual -ne $expected) {
+        if (-not $pick.IsLocal -and (Test-Path $pick.Path)) { Remove-Item $pick.Path -Force -ErrorAction SilentlyContinue }
+        throw "$($pick.Name) 哈希不匹配（文件可能损坏或被替换），拒绝安装。"
+    }
     Write-Ok "SHA-256 校验通过"
 
     if (-not (Get-Command Get-AuthenticodeSignature -ErrorAction SilentlyContinue)) {
         Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security') -ErrorAction Stop
     }
-    $sig = Get-AuthenticodeSignature -FilePath $pick.File.FullName
-    if ($sig.Status -ne 'Valid') { throw "$($pick.File.Name) 数字签名无效（$($sig.Status)），拒绝安装。" }
+    $sig = Get-AuthenticodeSignature -FilePath $pick.Path
+    if ($sig.Status -ne 'Valid') {
+        if (-not $pick.IsLocal -and (Test-Path $pick.Path)) { Remove-Item $pick.Path -Force -ErrorAction SilentlyContinue }
+        throw "$($pick.Name) 数字签名无效（$($sig.Status)），拒绝安装。"
+    }
     Write-Ok "签名有效：$($sig.SignerCertificate.GetNameInfo('SimpleName', $false))"
 
-    return @{ Path = $pick.File.FullName; Version = $pick.Version }
+    return @{ Path = $pick.Path; Version = $pick.Version; Cleanup = (-not $pick.IsLocal) }
 }
 
 # ================================================================ 共享端 usbipd-win
@@ -153,20 +196,26 @@ function Install-Server {
     if (-not $installed -or $installed -lt $ServerMinimumVersion -or $Upgrade) {
         $arch = Get-MachineArch
         $package = Select-Package "^usbipd-win_([\d\.]+)_$arch\.msi$" "usbipd-win ($arch)"
-
-        if ($installed -and $installed -ge $package.Version) {
-            Write-Ok "安装包版本 $($package.Version) 不高于已安装版本，跳过。"
+        try {
+            if ($installed -and $installed -ge $package.Version) {
+                Write-Ok "安装包版本 $($package.Version) 不高于已安装版本，跳过。"
+            }
+            else {
+                Write-Step "静默安装 usbipd-win $($package.Version)"
+                $log = Join-Path $env:TEMP ("usbipd-install-{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
+                $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList "/i `"$($package.Path)`" /qn /norestart /l*v `"$log`"" -Wait -PassThru
+                switch ($p.ExitCode) {
+                    0       { Write-Ok '安装完成。' }
+                    3010    { Write-Warn '安装完成，需要重启。'; $script:RestartRequired = $true }
+                    1641    { Write-Warn '安装完成，系统将重启。' }
+                    1618    { throw '另一个安装程序正在运行，请稍后重试。' }
+                    default { throw "msiexec 失败，退出码 $($p.ExitCode)。日志：$log" }
+                }
+            }
         }
-        else {
-            Write-Step "静默安装 usbipd-win $($package.Version)"
-            $log = Join-Path $env:TEMP ("usbipd-install-{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
-            $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList "/i `"$($package.Path)`" /qn /norestart /l*v `"$log`"" -Wait -PassThru
-            switch ($p.ExitCode) {
-                0       { Write-Ok '安装完成。' }
-                3010    { Write-Warn '安装完成，需要重启。'; $script:RestartRequired = $true }
-                1641    { Write-Warn '安装完成，系统将重启。' }
-                1618    { throw '另一个安装程序正在运行，请稍后重试。' }
-                default { throw "msiexec 失败，退出码 $($p.ExitCode)。日志：$log" }
+        finally {
+            if ($package.Cleanup -and (Test-Path $package.Path)) {
+                Remove-Item $package.Path -Force -ErrorAction SilentlyContinue
             }
         }
     }
@@ -216,24 +265,30 @@ function Install-Client {
     else {
         $arch = Get-MachineArch
         $package = Select-Package "^USBip-([\d\.]+)-$arch\.exe$" "usbip-win2 ($arch)"
-
-        if ($installed -and $installed -ge $package.Version) {
-            Write-Ok "安装包版本 $($package.Version) 不高于已安装版本，跳过。"
-        }
-        else {
-            Write-Step "静默安装 usbip-win2 $($package.Version)（所有 USB 3.0 集线器会短暂重置，键鼠可能断开几秒）"
-            $log = Join-Path $env:TEMP ("usbip-win2-install-{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
-            # Inno Setup：只装主程序 + 客户端驱动，不装 GUI/SDK/调试符号
-            $setupArgs = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /COMPONENTS=`"main,client`" /TASKS=`"vcredist`" /LOG=`"$log`""
-            $p = Start-Process -FilePath $package.Path -ArgumentList $setupArgs -Wait -PassThru
-            switch ($p.ExitCode) {
-                0       { Write-Ok '安装完成。' }
-                2       { throw '安装被取消。' }
-                5       { throw '安装被取消。' }
-                8       { throw "安装前需要先重启电脑（有挂起的系统更新或驱动操作），重启后再运行本脚本。日志：$log" }
-                default { throw "安装失败，退出码 $($p.ExitCode)。日志：$log" }
+        try {
+            if ($installed -and $installed -ge $package.Version) {
+                Write-Ok "安装包版本 $($package.Version) 不高于已安装版本，跳过。"
             }
-            $script:RestartRequired = $true   # 安装包声明了 AlwaysRestart
+            else {
+                Write-Step "静默安装 usbip-win2 $($package.Version)（所有 USB 3.0 集线器会短暂重置，键鼠可能断开几秒）"
+                $log = Join-Path $env:TEMP ("usbip-win2-install-{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
+                # Inno Setup：只装主程序 + 客户端驱动，不装 GUI/SDK/调试符号
+                $setupArgs = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /COMPONENTS=`"main,client`" /TASKS=`"vcredist`" /LOG=`"$log`""
+                $p = Start-Process -FilePath $package.Path -ArgumentList $setupArgs -Wait -PassThru
+                switch ($p.ExitCode) {
+                    0       { Write-Ok '安装完成。' }
+                    2       { throw '安装被取消。' }
+                    5       { throw '安装被取消。' }
+                    8       { throw "安装前需要先重启电脑（有挂起的系统更新或驱动操作），重启后再运行本脚本。日志：$log" }
+                    default { throw "安装失败，退出码 $($p.ExitCode)。日志：$log" }
+                }
+                $script:RestartRequired = $true   # 安装包声明了 AlwaysRestart
+            }
+        }
+        finally {
+            if ($package.Cleanup -and (Test-Path $package.Path)) {
+                Remove-Item $package.Path -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 

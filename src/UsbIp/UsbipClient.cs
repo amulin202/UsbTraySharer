@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32;
 
 namespace UsbTraySharer
@@ -65,16 +68,60 @@ namespace UsbTraySharer
     {
         private static readonly TimeSpan QueryTimeout = TimeSpan.FromSeconds(10);
         private static readonly TimeSpan AttachTimeout = TimeSpan.FromSeconds(45);
+        private static readonly TimeSpan FindCacheTtl = TimeSpan.FromSeconds(60);
 
-        private static readonly Regex HostPattern = new Regex(@"^[A-Za-z0-9][A-Za-z0-9.\-]{0,252}$", RegexOptions.CultureInvariant);
-        private static readonly Regex PortLine = new Regex(@"^\s*Port\s+(\d+):", RegexOptions.CultureInvariant);
-        private static readonly Regex HardwareIdLine = new Regex(@"\(([0-9a-fA-F]{4}:[0-9a-fA-F]{4})\)\s*$", RegexOptions.CultureInvariant);
-        private static readonly Regex LocationLine = new Regex(@"usbip://(\S+?):(\d+)/(\S+)", RegexOptions.CultureInvariant);
+        private static readonly Regex HostPattern = new Regex(@"^[A-Za-z0-9][A-Za-z0-9.\-]{0,252}$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        private static readonly Regex PortLine = new Regex(@"^\s*Port\s+(\d+):",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        private static readonly Regex HardwareIdLine = new Regex(@"\(([0-9a-fA-F]{4}:[0-9a-fA-F]{4})\)\s*$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        private static readonly Regex LocationLine = new Regex(@"usbip://(\S+?):(\d+)/(\S+)",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        private static readonly Regex DisplayNamePattern = new Regex(@"^USBip(\s|$)",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        private static readonly object FindCacheGate = new object();
+        private static string? _cachedExecutable;
+        private static DateTime _cachedAtUtc = DateTime.MinValue;
 
         public static bool IsValidHost(string? host) => host != null && HostPattern.IsMatch(host);
 
-        /// <summary>固定安装目录或 HKLM 卸载信息中的安装位置（均需管理员才能写入）。</summary>
+        /// <summary>安装驱动后显式失效路径缓存。</summary>
+        public static void InvalidateCache()
+        {
+            lock (FindCacheGate)
+            {
+                _cachedExecutable = null;
+                _cachedAtUtc = DateTime.MinValue;
+            }
+        }
+
+        /// <summary>
+        /// 固定安装目录或 HKLM 卸载信息中的安装位置（带 60 秒缓存，避免未安装时每轮询都全量扫描数百条卸载注册表项）。
+        /// </summary>
         public static string? FindExecutable()
+        {
+            var now = DateTime.UtcNow;
+            lock (FindCacheGate)
+            {
+                if (now - _cachedAtUtc < FindCacheTtl)
+                {
+                    if (_cachedExecutable == null || File.Exists(_cachedExecutable))
+                        return _cachedExecutable;
+                }
+            }
+
+            var resolved = FindExecutableUncached();
+            lock (FindCacheGate)
+            {
+                _cachedExecutable = resolved;
+                _cachedAtUtc = now;
+            }
+            return resolved;
+        }
+
+        private static string? FindExecutableUncached()
         {
             var path = Usbipd.FindInProgramFiles("USBip", "usbip.exe");
             if (path != null) return path;
@@ -90,11 +137,11 @@ namespace UsbTraySharer
                     using var entry = uninstall.OpenSubKey(name);
                     // “USBip” 或 “USBip version x”，排除 usbipd-win
                     if (entry?.GetValue("DisplayName") is not string displayName ||
-                        !Regex.IsMatch(displayName, @"^USBip(\s|$)")) continue;
+                        !DisplayNamePattern.IsMatch(displayName)) continue;
                     if (entry.GetValue("InstallLocation") is not string dir || dir.Length == 0) continue;
 
-                    var candidate = System.IO.Path.Combine(dir, "usbip.exe");
-                    if (System.IO.File.Exists(candidate)) return candidate;
+                    var candidate = Path.Combine(dir, "usbip.exe");
+                    if (File.Exists(candidate)) return candidate;
                 }
             }
             return null;
@@ -104,20 +151,29 @@ namespace UsbTraySharer
 
         private static string RequireExecutable() => FindExecutable() ?? throw new UsbipClientNotFoundException();
 
-        public static IReadOnlyList<ImportedDevice> GetImportedDevices()
+        public static IReadOnlyList<ImportedDevice> GetImportedDevices() =>
+            GetImportedDevicesAsync().GetAwaiter().GetResult();
+
+        public static async Task<IReadOnlyList<ImportedDevice>> GetImportedDevicesAsync(CancellationToken cancellation = default)
         {
-            var result = ProcessRunner.Run(RequireExecutable(), "port", QueryTimeout);
+            var result = await ProcessRunner.RunAsync(RequireExecutable(), "port", QueryTimeout, cancellation: cancellation)
+                .ConfigureAwait(false);
             if (result.ExitCode != 0)
                 throw new InvalidOperationException($"读取已连接的远程设备失败：{result.Message}");
             return ImportedDeviceNames.Enrich(ParsePortOutput(result.Output));
         }
 
         /// <summary>连接远程设备，返回本机虚拟端口号。tcpPort 非默认时用于跨网络中继。</summary>
-        public static int Attach(string host, string busId, int tcpPort = UsbipProtocol.DefaultPort)
+        public static int Attach(string host, string busId, int tcpPort = UsbipProtocol.DefaultPort) =>
+            AttachAsync(host, busId, tcpPort).GetAwaiter().GetResult();
+
+        public static async Task<int> AttachAsync(string host, string busId, int tcpPort = UsbipProtocol.DefaultPort,
+            CancellationToken cancellation = default)
         {
             Validate(host, busId);
-            var result = ProcessRunner.Run(RequireExecutable(),
-                $"{TcpPortOption(tcpPort)}attach -r {host} -b {busId} --once --terse", AttachTimeout);
+            var result = await ProcessRunner.RunAsync(RequireExecutable(),
+                $"{TcpPortOption(tcpPort)}attach -r {host} -b {busId} --once --terse", AttachTimeout, cancellation: cancellation)
+                .ConfigureAwait(false);
             if (result.ExitCode != 0)
                 throw new InvalidOperationException($"连接设备 {busId} 失败：{result.Message}{ExplainAttachError(result.Message)}");
 
@@ -126,16 +182,22 @@ namespace UsbTraySharer
         }
 
         /// <summary>断开远程设备，并停止 usbip-win2 对它的自动重连。</summary>
-        public static void Detach(ImportedDevice device, string? connectHost = null)
+        public static void Detach(ImportedDevice device, string? connectHost = null) =>
+            DetachAsync(device, connectHost).GetAwaiter().GetResult();
+
+        public static async Task DetachAsync(ImportedDevice device, string? connectHost = null,
+            CancellationToken cancellation = default)
         {
             var exe = RequireExecutable();
-            var result = ProcessRunner.Run(exe, $"detach -p {device.Port}", QueryTimeout);
+            var result = await ProcessRunner.RunAsync(exe, $"detach -p {device.Port}", QueryTimeout, cancellation: cancellation)
+                .ConfigureAwait(false);
             if (result.ExitCode != 0)
                 throw new InvalidOperationException($"断开端口 {device.Port} 失败：{result.Message}");
 
             var host = connectHost ?? device.Host;
             if (IsValidHost(host) && Usbipd.IsValidBusId(device.BusId))
-                ProcessRunner.Run(exe, $"{TcpPortOption(device.TcpPort)}attach -r {host} -b {device.BusId} -x", QueryTimeout);
+                await ProcessRunner.RunAsync(exe, $"{TcpPortOption(device.TcpPort)}attach -r {host} -b {device.BusId} -x",
+                    QueryTimeout, cancellation: cancellation).ConfigureAwait(false);
         }
 
         /// <summary>

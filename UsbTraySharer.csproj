@@ -9,33 +9,40 @@
     <Nullable>enable</Nullable>
     <RootNamespace>UsbTraySharer</RootNamespace>
     <AssemblyName>UsbTraySharer</AssemblyName>
-    <PlatformTarget>x64</PlatformTarget>
+    <PlatformTarget Condition="'$(PlatformTarget)' == ''">x64</PlatformTarget>
     <Prefer32Bit>false</Prefer32Bit>
-    <ApplicationManifest>app.manifest</ApplicationManifest>
-    <ApplicationIcon>icon.ico</ApplicationIcon>
-    <Version>1.0.0.0</Version>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
-    <InformationalVersion>1.0.0.0</InformationalVersion>
+    <ApplicationManifest>Resources\app.manifest</ApplicationManifest>
+    <ApplicationIcon>Resources\icon.ico</ApplicationIcon>
+    <AppConfig>Resources\App.config</AppConfig>
+    <Version>1.1.0.0</Version>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
+    <FileVersion>1.1.0.0</FileVersion>
+    <InformationalVersion>1.1.0.0</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Product>USB 共享托盘</Product>
     <AssemblyTitle>USB 共享托盘</AssemblyTitle>
+
+    <!-- 按目标架构精简打包，不再把 arm64 依赖混入 x64 构建；PackageMode 支持 Offline / Lite -->
+    <PackageArch Condition="'$(PackageArch)' == '' And '$(PlatformTarget)' == 'ARM64'">arm64</PackageArch>
+    <PackageArch Condition="'$(PackageArch)' == ''">x64</PackageArch>
+    <PackageMode Condition="'$(PackageMode)' == ''">Offline</PackageMode>
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- 框架自带的 JavaScriptSerializer，用于解析 `usbipd state` 的 JSON 输出 -->
+    <!-- 框架自带的 JavaScriptSerializer，用于解析 JSON 输出（已移除旧式 Microsoft.VisualBasic 依赖） -->
     <Reference Include="System.Web.Extensions" />
-    <!-- 框架自带的 InputBox，用于“手动添加电脑” -->
-    <Reference Include="Microsoft.VisualBasic" />
   </ItemGroup>
 
   <ItemGroup>
-    <!-- 离线安装：脚本、双击入口与安装包随 exe 一起发布，托盘“安装…”菜单直接调用，不联网 -->
     <None Remove="deploy\**\*" />
     <None Include="deploy\Install-Usbipd.ps1" Link="Install-Usbipd.ps1" CopyToOutputDirectory="PreserveNewest" />
     <None Include="deploy\*.cmd" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
-    <None Include="deploy\packages\**\*" Link="packages\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="deploy\licenses\**\*" Link="licenses\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="deploy\packages\SHA256SUMS.txt" Link="packages\SHA256SUMS.txt" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="deploy\packages\easytier\$(PackageArch)\**\*" Link="packages\easytier\$(PackageArch)\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Offline 模式随包附带当前架构的驱动安装包；Lite 模式按需经 SHA-256 + 签名校验在线拉取 -->
+    <None Condition="'$(PackageMode)' == 'Offline'" Include="deploy\packages\*$(PackageArch).msi" Link="packages\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Condition="'$(PackageMode)' == 'Offline'" Include="deploy\packages\*$(PackageArch).exe" Link="packages\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Update="readme.md" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

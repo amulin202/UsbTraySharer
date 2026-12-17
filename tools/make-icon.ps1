@@ -1,6 +1,10 @@
-# 生成 exe 图标 icon.ico（多尺寸 PNG 封装），与运行时托盘图标风格一致。
-# 用法：powershell -ExecutionPolicy Bypass -File tools\make-icon.ps1 [-Out ..\icon.ico]
-param([string]$Out = (Join-Path $PSScriptRoot '..\icon.ico'))
+﻿# 生成 exe 图标 icon.ico（多尺寸 PNG 封装），与运行时托盘图标风格一致。
+# 用法：powershell -ExecutionPolicy Bypass -File tools\make-icon.ps1 [-Out ..\Resources\icon.ico]
+param([string]$Out)
+if (-not $Out) {
+    $scriptRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+    $Out = Join-Path $scriptRoot '..\Resources\icon.ico'
+}
 
 Add-Type -AssemblyName System.Drawing
 

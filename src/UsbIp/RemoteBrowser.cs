@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace UsbTraySharer
@@ -64,7 +65,7 @@ namespace UsbTraySharer
     {
         private static readonly TimeSpan QueryTimeout = TimeSpan.FromSeconds(2);
         private static readonly TimeSpan TunnelQueryTimeout = TimeSpan.FromSeconds(8);
-        private static readonly TimeSpan ReverseDnsTimeout = TimeSpan.FromMilliseconds(1500);
+        private static readonly TimeSpan ReverseDnsTimeout = TimeSpan.FromMilliseconds(1200);
         private static readonly ConcurrentDictionary<string, string> DisplayNames =
             new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
@@ -72,17 +73,26 @@ namespace UsbTraySharer
         /// <param name="tunnel">运行中的跨网络连接；null 表示未启用。</param>
         /// <param name="relayHosts">本地中继端口 → 跨网络对端标识，用于识别经中继连接的已导入设备。</param>
         public static async Task<RemoteSnapshot> LoadAsync(bool scanLan, EasyTierNetwork? tunnel,
-            IReadOnlyDictionary<int, string> relayHosts)
+            IReadOnlyDictionary<int, string> relayHosts, bool forceTunnelRefresh = false,
+            CancellationToken cancellation = default)
         {
             if (scanLan)
             {
-                var servers = await LanDiscovery.FindServersAsync().ConfigureAwait(false);
+                var (servers, peerNames) = await LanDiscovery.FindServersWithNamesAsync(cancellation).ConfigureAwait(false);
+                foreach (var kv in peerNames)
+                {
+                    if (!string.IsNullOrEmpty(kv.Value))
+                    {
+                        var ipStr = kv.Key.ToString();
+                        DisplayNames[ipStr] = $"{kv.Value} ({ipStr})";
+                    }
+                }
                 Settings.AddRemoteHosts(servers.Select(s => s.ToString()));
             }
 
-            var lanTask = Task.WhenAll(Settings.RemoteHosts.Select(QueryHostAsync));
-            var tunnelTask = QueryTunnelAsync(tunnel);
-            var importedTask = Task.Run(LoadImported);
+            var lanTask = Task.WhenAll(Settings.RemoteHosts.Select(h => QueryHostAsync(h, cancellation)));
+            var tunnelTask = QueryTunnelAsync(tunnel, forceTunnelRefresh, cancellation);
+            var importedTask = LoadImportedAsync(cancellation);
 
             var lanHosts = await lanTask.ConfigureAwait(false);
             var (tunnelHosts, tunnelStatus) = await tunnelTask.ConfigureAwait(false);
@@ -99,7 +109,8 @@ namespace UsbTraySharer
             return new RemoteSnapshot(hosts, imported, installed, error, tunnelStatus);
         }
 
-        private static async Task<(IReadOnlyList<RemoteHostInfo> Hosts, string? Status)> QueryTunnelAsync(EasyTierNetwork? tunnel)
+        private static async Task<(IReadOnlyList<RemoteHostInfo> Hosts, string? Status)> QueryTunnelAsync(
+            EasyTierNetwork? tunnel, bool forceRefresh, CancellationToken cancellation)
         {
             if (tunnel == null) return (Array.Empty<RemoteHostInfo>(), null);
             if (!tunnel.IsRunning || tunnel.Socks is not { } socks)
@@ -109,7 +120,7 @@ namespace UsbTraySharer
             int relays;
             try
             {
-                (peers, relays) = await Task.Run(tunnel.GetPeers).ConfigureAwait(false);
+                (peers, relays) = await tunnel.GetPeersAsync(cancellation, forceRefresh).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -122,8 +133,8 @@ namespace UsbTraySharer
                 var name = $"跨网络 · {peer.MachineName}" + (string.IsNullOrEmpty(peer.Latency) ? "" : $"（{peer.Latency} ms）");
                 try
                 {
-                    var infoTask = DeviceInfo.QueryAsync(socks, peer.MappedAddress, TunnelQueryTimeout);
-                    var devices = await UsbipProtocol.QueryDevicesAsync(peer.MappedAddress, TunnelQueryTimeout, socks, key)
+                    var infoTask = DeviceInfo.QueryAsync(socks, peer.MappedAddress, TunnelQueryTimeout, cancellation);
+                    var devices = await UsbipProtocol.QueryDevicesAsync(peer.MappedAddress, TunnelQueryTimeout, socks, key, cancellation)
                         .ConfigureAwait(false);
                     var info = await infoTask.ConfigureAwait(false);
                     // 包括已被占用、不在设备列表中的设备
@@ -140,20 +151,21 @@ namespace UsbTraySharer
                 }
             })).ConfigureAwait(false);
 
-            var status = relays == 0
+            var status = relays == 0 && peers.Count == 0
                 ? "正在连接公共节点…"
                 : peers.Count == 0
-                    ? $"已连接 {relays} 个公共节点，等待另一台电脑上线"
+                    ? $"已连接 {relays} 个节点，等待另一台电脑上线"
                     : $"已连接，发现 {peers.Count} 台电脑";
             return (hosts, status);
         }
 
-        private static (bool Installed, IReadOnlyList<ImportedDevice> Imported, string? Error) LoadImported()
+        private static async Task<(bool Installed, IReadOnlyList<ImportedDevice> Imported, string? Error)> LoadImportedAsync(
+            CancellationToken cancellation)
         {
             if (!UsbipClient.IsInstalled) return (false, Array.Empty<ImportedDevice>(), null);
             try
             {
-                var imported = UsbipClient.GetImportedDevices();
+                var imported = await UsbipClient.GetImportedDevicesAsync(cancellation).ConfigureAwait(false);
                 foreach (var device in imported) Settings.RememberDeviceName(device.Serial, device.Name);
                 return (true, imported, null);
             }
@@ -163,13 +175,13 @@ namespace UsbTraySharer
             }
         }
 
-        private static Task<RemoteHostInfo> QueryHostAsync(string host) => Task.Run(async () =>
+        private static Task<RemoteHostInfo> QueryHostAsync(string host, CancellationToken cancellation) => Task.Run(async () =>
         {
             try
             {
                 var address = Resolve(host);
-                var devicesTask = UsbipProtocol.QueryDevicesAsync(address, QueryTimeout, hostKey: host);
-                var name = await GetDisplayNameAsync(host, address).ConfigureAwait(false);
+                var devicesTask = UsbipProtocol.QueryDevicesAsync(address, QueryTimeout, hostKey: host, cancellation: cancellation);
+                var name = await GetDisplayNameAsync(host, address, cancellation).ConfigureAwait(false);
                 return new RemoteHostInfo(host, name, WithRememberedNames(await devicesTask.ConfigureAwait(false)), null);
             }
             catch (Exception ex)
@@ -178,7 +190,7 @@ namespace UsbTraySharer
                 return new RemoteHostInfo(host, DisplayNames.TryGetValue(host, out var n) ? n : host,
                     Array.Empty<RemoteDevice>(), message);
             }
-        });
+        }, cancellation);
 
         /// <summary>对端没有公布型号时，用之前记住的型号（按序列号）。</summary>
         private static IReadOnlyList<RemoteDevice> WithRememberedNames(IReadOnlyList<RemoteDevice> devices) =>
@@ -193,7 +205,7 @@ namespace UsbTraySharer
         }
 
         /// <summary>“主机名 (IP)”；反向解析失败或超时时只显示 IP。</summary>
-        private static async Task<string> GetDisplayNameAsync(string host, IPAddress address)
+        private static async Task<string> GetDisplayNameAsync(string host, IPAddress address, CancellationToken cancellation)
         {
             if (DisplayNames.TryGetValue(host, out var cached)) return cached;
 
@@ -205,12 +217,20 @@ namespace UsbTraySharer
             else
             {
                 var lookup = Task.Run(() => Dns.GetHostEntry(address).HostName);
-                var finished = await Task.WhenAny(lookup, Task.Delay(ReverseDnsTimeout)).ConfigureAwait(false);
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+                linked.CancelAfter(ReverseDnsTimeout);
+                var finished = await Task.WhenAny(lookup, Task.Delay(Timeout.Infinite, linked.Token)).ConfigureAwait(false);
                 string? hostName = null;
-                if (finished == lookup && lookup.Status == TaskStatus.RanToCompletion)
-                    hostName = lookup.Result.Split('.')[0];
+                if (finished == lookup)
+                {
+                    linked.Cancel();
+                    if (lookup.Status == TaskStatus.RanToCompletion)
+                        hostName = lookup.Result.Split('.')[0];
+                }
                 else
+                {
                     _ = lookup.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                }
 
                 name = string.IsNullOrEmpty(hostName) || hostName == host ? host : $"{hostName} ({host})";
             }

@@ -6,6 +6,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
@@ -33,8 +34,9 @@ namespace UsbTraySharer
             {
                 listener.Start();
             }
-            catch (SocketException)
+            catch (SocketException ex)
             {
+                AppLog.Warn("DeviceInfo", $"无法监听 {ListenAddress}:{Port}", ex);
                 return null;
             }
             var server = new Server(listener);
@@ -73,7 +75,7 @@ namespace UsbTraySharer
             public void Dispose()
             {
                 _stopped = true;
-                _listener.Stop();
+                try { _listener.Stop(); } catch (SocketException) { }
             }
         }
 
@@ -83,22 +85,34 @@ namespace UsbTraySharer
             {
                 try
                 {
+                    using var cts = new CancellationTokenSource(ServeTimeout);
                     var stream = client.GetStream();
-                    var work = Task.Run(async () =>
+                    var work = ServeCoreAsync(stream, devices);
+                    var finished = await Task.WhenAny(work, Task.Delay(Timeout.Infinite, cts.Token)).ConfigureAwait(false);
+                    if (finished != work)
                     {
-                        var request = await ReadExactlyAsync(stream, Request.Length).ConfigureAwait(false);
-                        if (!request.SequenceEqual(Request)) return;
-                        var reply = Encoding.UTF8.GetBytes(Serialize(devices()));
-                        await stream.WriteAsync(reply, 0, reply.Length).ConfigureAwait(false);
-                    });
-                    await Task.WhenAny(work, Task.Delay(ServeTimeout)).ConfigureAwait(false);
-                    _ = work.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                        client.Close();
+                        _ = work.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                    }
+                    else
+                    {
+                        cts.Cancel();
+                        await work.ConfigureAwait(false);
+                    }
                 }
                 catch (Exception)
                 {
                     // 对端断开或请求无效，忽略
                 }
             }
+        }
+
+        private static async Task ServeCoreAsync(NetworkStream stream, Func<IReadOnlyList<UsbDevice>> devices)
+        {
+            var request = await ReadExactlyAsync(stream, Request.Length).ConfigureAwait(false);
+            if (!request.SequenceEqual(Request)) return;
+            var reply = Encoding.UTF8.GetBytes(Serialize(devices()));
+            await stream.WriteAsync(reply, 0, reply.Length).ConfigureAwait(false);
         }
 
         /// <summary>只公布已共享且已连接的设备，与 USB/IP 设备列表的范围一致。</summary>
@@ -118,31 +132,38 @@ namespace UsbTraySharer
 
         /// <summary>使用端：经 SOCKS5 查询跨网络对端，返回 BusId → (型号, 序列号)。对端是旧版本或无响应时返回空表。</summary>
         public static async Task<IReadOnlyDictionary<string, (string? Description, string? Serial)>> QueryAsync(
-            IPEndPoint socks, IPAddress target, TimeSpan timeout)
+            IPEndPoint socks, IPAddress target, TimeSpan timeout, CancellationToken cancellation = default)
         {
-            TcpClient? client = null;
+            using var client = new TcpClient(AddressFamily.InterNetwork) { NoDelay = true };
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            linked.CancelAfter(timeout);
             try
             {
-                var work = Task.Run(async () =>
+                var work = QueryCoreAsync(client, socks, target);
+                var finished = await Task.WhenAny(work, Task.Delay(Timeout.Infinite, linked.Token)).ConfigureAwait(false);
+                if (finished == work)
                 {
-                    client = await Socks5.ConnectAsync(socks, target, Port).ConfigureAwait(false);
-                    var stream = client.GetStream();
-                    await stream.WriteAsync(Request, 0, Request.Length).ConfigureAwait(false);
-                    return Parse(await ReadToEndAsync(stream).ConfigureAwait(false));
-                });
-                var finished = await Task.WhenAny(work, Task.Delay(timeout)).ConfigureAwait(false);
-                if (finished == work && work.Status == TaskStatus.RanToCompletion) return work.Result;
+                    linked.Cancel();
+                    return await work.ConfigureAwait(false);
+                }
+
+                client.Close();
                 _ = work.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
             }
             catch (Exception)
             {
                 // 退回只显示 VID/序列号
             }
-            finally
-            {
-                client?.Close();
-            }
             return Empty;
+        }
+
+        private static async Task<IReadOnlyDictionary<string, (string? Description, string? Serial)>> QueryCoreAsync(
+            TcpClient client, IPEndPoint socks, IPAddress target)
+        {
+            await Socks5.ConnectAsync(client, socks, target, Port).ConfigureAwait(false);
+            var stream = client.GetStream();
+            await stream.WriteAsync(Request, 0, Request.Length).ConfigureAwait(false);
+            return Parse(await ReadToEndAsync(stream).ConfigureAwait(false));
         }
 
         private static readonly IReadOnlyDictionary<string, (string?, string?)> Empty =
@@ -186,7 +207,7 @@ namespace UsbTraySharer
 
         private static async Task<string> ReadToEndAsync(Stream stream)
         {
-            var buffer = new MemoryStream();
+            using var buffer = new MemoryStream();
             var chunk = new byte[4096];
             int read;
             while ((read = await stream.ReadAsync(chunk, 0, chunk.Length).ConfigureAwait(false)) > 0)
